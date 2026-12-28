@@ -1,0 +1,6 @@
+{
+  "name": "CLOUDTAN: Arquitectos de la Nube",
+  "description": "Juego de estrategia estilo Catán temático de ciberseguridad e infraestructura cloud, 100% client-side con tablero hexagonal SVG interactivo, IA, comercio, cartas de desarrollo y audio sintetizado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
