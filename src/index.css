@@ -1,127 +1,66 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
 }
 
 @layer base {
   html,
-  body,
-  #root {
-    height: 100%;
-    background-color: #06101f;
+  body {
+    background-color: #070d17;
     color: #e2e8f0;
     font-family: var(--font-sans);
   }
 
-  button:not(:disabled) {
+  button:not(:disabled),
+  a[href],
+  select {
     cursor: pointer;
   }
-}
 
-.font-display {
-  font-family: var(--font-display);
-}
-
-.font-mono-num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-@keyframes float-up-fade {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, 6px) scale(0.88);
-  }
-  18% {
-    opacity: 1;
-    transform: translate(-50%, -8px) scale(1);
-  }
-  75% {
-    opacity: 1;
-    transform: translate(-50%, -32px) scale(1);
-  }
-  100% {
-    opacity: 0;
-    transform: translate(-50%, -48px) scale(0.92);
+  *:focus-visible {
+    outline: 2px solid #22d3ee;
+    outline-offset: 2px;
   }
 }
 
-@keyframes dice-roll-pop {
-  0% {
-    transform: scale(0.85) rotate(-14deg);
-  }
-  40% {
-    transform: scale(1.12) rotate(12deg);
-  }
-  75% {
-    transform: scale(0.96) rotate(-5deg);
-  }
-  100% {
-    transform: scale(1) rotate(0deg);
-  }
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
 }
 
-@keyframes pulse-ring {
-  0%, 100% {
-    opacity: 0.92;
-  }
-  50% {
-    opacity: 0.45;
-  }
+.spot:focus {
+  outline: none;
 }
 
-@keyframes ddos-alert {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.85;
-    transform: scale(1.03);
-  }
+.spot:focus-visible .spot-mark {
+  stroke: #fff;
+  stroke-width: 5;
 }
 
-.animate-float-up {
-  animation: float-up-fade 1.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  pointer-events: none;
+@keyframes glow {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
 }
 
-.animate-dice-roll {
-  animation: dice-roll-pop 0.42s cubic-bezier(0.16, 1, 0.3, 1);
+.glow {
+  animation: glow 1.4s ease-in-out infinite;
 }
 
-.animate-pulse-ring {
-  animation: pulse-ring 1.3s ease-in-out infinite;
+/* Ventanas: centradas si caben y con desplazamiento si no */
+[role='dialog'] {
+  overflow-y: auto;
+  align-items: safe center;
 }
 
-.animate-ddos-alert {
-  animation: ddos-alert 0.8s ease-in-out 2;
+[role='dialog']:focus {
+  outline: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-float-up,
-  .animate-dice-roll,
-  .animate-pulse-ring,
-  .animate-ddos-alert {
+  .glow {
     animation: none;
   }
-}
-
-/* Subtle custom scrollbars for dark cyber-tabletop HUD */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.4);
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.45);
-  border-radius: 3px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.65);
 }

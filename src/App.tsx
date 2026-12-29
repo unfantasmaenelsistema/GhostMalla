@@ -1,1022 +1,330 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  BotTradeOfferModal,
-  CloudEventModal,
-  GlossaryModal,
-  QuizModal,
-} from './components/EducationModals';
-import { HexBoard } from './components/HexBoard';
-import { HudPanel } from './components/HudPanel';
-import {
-  DevPickerModal,
-  DiscardModal,
-  SetupModal,
-  StealModal,
-  TradeModal,
-  VictoryModal,
-} from './components/Modals';
-import {
-  maybeGenerateBotTradeOffer,
-  runBotDiscard,
-  runBotMoveRobber,
-  runBotRoadBuilding,
-  runBotSetupNode,
-  runBotSetupRoad,
-  runBotSteal,
-  runSingleBotMainAction,
-} from './game/ai';
-import {
-  CLOUD_EVENTS,
-  CONCEPTS,
-  CloudEventDef,
-  QUIZ_QUESTIONS,
-  QuizQuestion,
-  calculateVertexProbabilityAnalysis,
-} from './game/education';
-import {
-  applyCloudEvent,
-  buildCluster,
-  buildNode,
-  buildRoad,
-  buyDevCard,
-  canAfford,
-  createInitialGame,
-  discardPlayerCards,
-  endTurn,
-  executePlayerTrade,
-  executeSteal,
-  getValidClusterVertices,
-  getValidNodeVertices,
-  getValidRoadEdges,
-  moveRobber,
-  placeSetupNode,
-  placeSetupRoad,
-  playDevCard,
-  recordQuizResult,
-  rollDice,
-  tradeWithBank,
-  unlockConcept,
-} from './game/rules';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, House, Pause, Play, Volume2, VolumeX } from 'lucide-react';
+import { btnPrimary } from './components/Dialog';
+import { EndDialog, HelpDialog, NoticeDialog, OfferDialog, QuizDialog, TradeDialog } from './components/Dialogs';
+import { ResIcon, TeamBadge } from './components/icons';
+import { Mode, NetMap } from './components/NetMap';
+import { SidePanel } from './components/SidePanel';
+import { DEFAULT_SETUP, Setup, TitleScreen } from './components/TitleScreen';
+import { cpuAccepts, cpuAction, planTurn } from './game/ai';
+import { CONTRACTS, MEASURES, RES, RESOURCES } from './game/data';
+import { apply, chanceAt, cpdSpots, createGame, downSites, lastRound, linkSpots, MAX_ROUNDS, score, siteSpots, ZONES_AT } from './game/engine';
+import { pickQuestion } from './game/quiz';
+import type { Question } from './game/quiz';
 import { soundEngine } from './game/sound';
-import {
-  clearGameState,
-  loadGameState,
-  loadMutePreference,
-  saveGameState,
-  saveMutePreference,
-} from './game/storage';
-import {
-  BUILD_COSTS,
-  BuildMode,
-  ConceptId,
-  DEFAULT_GAME_OPTIONS,
-  FloatingGain,
-  GameConfig,
-  GameState,
-  RESOURCE_META,
-  ResourceHand,
-  ResourceType,
-  TradeOffer,
-} from './game/types';
+import { loadGame, loadMuted, saveGame, saveMuted } from './game/storage';
+import type { Action, GameState } from './game/types';
 
-const DEFAULT_CONFIG: GameConfig = {
-  players: [
-    { name: 'Arquitecto 1', color: 'rojo', isBot: false },
-    { name: 'Bot Alfa', color: 'azul', isBot: true },
-    { name: 'Bot Beta', color: 'naranja', isBot: true },
-    { name: 'Bot Gamma', color: 'blanco', isBot: true },
-  ],
-  options: DEFAULT_GAME_OPTIONS,
-};
+type Modal = { kind: 'help' } | { kind: 'end' } | { kind: 'trade' } | { kind: 'quiz'; q: Question & { shown: string[] } };
 
-function getInitialAutoStart(): boolean {
-  if (typeof window === 'undefined') return false;
-  return new URLSearchParams(window.location.search).get('autostart') === '1';
+const CPU_DELAY_MS = 800;
+/** Acciones que no descubren nada ni dependen de otra persona y, por tanto, se pueden deshacer */
+const UNDOABLE: Action['type'][] = ['site', 'link', 'cpd', 'repair', 'swap'];
+
+function playSound(next: GameState, a: Action): void {
+  if (next.phase === 'over') return soundEngine.playVictory();
+  if (next.notice?.kind === 'incident' && a.type === 'roll') return soundEngine.playIncident();
+  if (a.type === 'roll') return soundEngine.playDiceRoll();
+  if (a.type === 'pick' || (a.type === 'quiz' && a.ok)) return soundEngine.playResourceCollect();
+  if (a.type === 'link' || a.type === 'site' || a.type === 'cpd') return soundEngine.playBuild(a.type);
+  if (a.type === 'swap' || (a.type === 'answer' && a.ok)) return soundEngine.playTrade();
+  if (a.type === 'measure' || a.type === 'contract' || a.type === 'repair') return soundEngine.playSecure();
 }
 
-function hydrateSavedState(raw: GameState | null): GameState | null {
-  if (!raw) return null;
-  return {
-    ...raw,
-    options: { ...DEFAULT_GAME_OPTIONS, ...(raw.options ?? {}) },
-    unlockedConcepts: raw.unlockedConcepts ?? ['nodo', 'enlace'],
-    stats: {
-      rollsCount: raw.stats?.rollsCount ?? 0,
-      ddosCount: raw.stats?.ddosCount ?? 0,
-      tradesCount: raw.stats?.tradesCount ?? 0,
-      portTradesCount: raw.stats?.portTradesCount ?? 0,
-      robberBlocksCount: raw.stats?.robberBlocksCount ?? 0,
-      diceHistogram: raw.stats?.diceHistogram ?? {},
-      quizCorrect: raw.stats?.quizCorrect ?? 0,
-      quizTotal: raw.stats?.quizTotal ?? 0,
-      eventsTriggered: raw.stats?.eventsTriggered ?? 0,
-    },
-  };
+function adviceText(a: Action): string {
+  switch (a.type) {
+    case 'site':
+      return 'Consejo: despliega un nodo en el cruce marcado.';
+    case 'link':
+      return 'Consejo: tiende el enlace marcado.';
+    case 'cpd':
+      return 'Consejo: amplía a CPD el nodo marcado.';
+    case 'repair':
+      return 'Consejo: repara el nodo marcado.';
+    case 'measure':
+      return `Consejo: pon en marcha ${MEASURES[a.id].name}.`;
+    case 'contract':
+      return `Consejo: firma con ${CONTRACTS[a.id].name}.`;
+    case 'swap':
+      return `Consejo: cambia ${RES[a.give].name} por ${RES[a.want].name} con la banca.`;
+    case 'pick':
+      return `Consejo: activa el ${a.num}, te conviene más.`;
+    case 'roll':
+      return 'Consejo: tira los dados.';
+    default:
+      return 'Consejo: guarda los recursos y termina el turno.';
+  }
 }
+
+const savedText = (s: GameState | null) => s && `Partida guardada: ronda ${s.round}, ${s.players.map((p, i) => `${p.name} ${score(s, i).total}`).join(', ')}.`;
 
 export default function App() {
-  const [savedGame, setSavedGame] = useState<GameState | null>(() =>
-    hydrateSavedState(loadGameState())
-  );
-  const [gameState, setGameState] = useState<GameState>(() => createInitialGame(DEFAULT_CONFIG));
-  const [screen, setScreen] = useState<'title' | 'playing'>(() =>
-    getInitialAutoStart() ? 'playing' : 'title'
-  );
-  const [buildMode, setBuildMode] = useState<BuildMode>('none');
-  const [tradeOpen, setTradeOpen] = useState(false);
-  const [glossaryOpen, setGlossaryOpen] = useState(false);
-  const [devPicker, setDevPicker] = useState<{ cardId: string; mode: 'overclock' | 'monopolio' } | null>(null);
-  const [muted, setMuted] = useState<boolean>(() => {
-    const m = loadMutePreference();
+  const [game, setGame] = useState<GameState | null>(null);
+  const [saved, setSaved] = useState<GameState | null>(loadGame);
+  const [setup, setSetup] = useState<Setup>(DEFAULT_SETUP);
+  const [modal, setModal] = useState<Modal | null>(null);
+  const [chosen, setChosen] = useState<Mode | null>(null);
+  const [hint, setHint] = useState<number | null>(null);
+  const [look, setLook] = useState<number | null>(null);
+  const [advice, setAdvice] = useState<string | null>(null);
+  const [reply, setReply] = useState<string | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [history, setHistory] = useState<GameState[]>([]);
+  const [muted, setMuted] = useState(() => {
+    const m = loadMuted();
     soundEngine.setMuted(m);
     return m;
   });
-  const [diceAnimating, setDiceAnimating] = useState(false);
-  const [ddosBanner, setDdosBanner] = useState(false);
-  const [floatingGains, setFloatingGains] = useState<FloatingGain[]>([]);
-  const [hoveredVertexId, setHoveredVertexId] = useState<number | null>(null);
-  const [tutorialDismissed, setTutorialDismissed] = useState(false);
-  const [microTip, setMicroTip] = useState<{ title: string; text: string } | null>(null);
-  const [activeQuiz, setActiveQuiz] = useState<{
-    question: QuizQuestion;
-    contextLabel: string;
-  } | null>(null);
-  const [activeCloudEvent, setActiveCloudEvent] = useState<CloudEventDef | null>(null);
-  const [pendingBotOffer, setPendingBotOffer] = useState<TradeOffer | null>(null);
+  const gameRef = useRef<GameState | null>(null);
 
-  const gainIdRef = useRef(1);
-  const botActionsThisTurnRef = useRef(0);
-  const prevTurnKeyRef = useRef('');
-  const lastEventTurnRef = useRef(0);
-  const botOfferedTurnRef = useRef<number>(-1);
-  const quizCursorRef = useRef(0);
-  const microTipTimerRef = useRef<number | null>(null);
-
-  // Mirror state machine to document.body.dataset.state
-  useEffect(() => {
-    if (screen === 'title') {
-      document.body.dataset.state = 'title';
-    } else if (gameState.phase === 'gameover') {
-      document.body.dataset.state = 'gameover';
-    } else {
-      document.body.dataset.state = 'playing';
-    }
-  }, [screen, gameState.phase]);
-
-  // Autosave game state in localStorage during active play
-  useEffect(() => {
-    if (screen === 'playing' && gameState.phase !== 'gameover') {
-      saveGameState(gameState);
-      setSavedGame(gameState);
-    } else if (screen === 'playing' && gameState.phase === 'gameover') {
-      clearGameState();
-      setSavedGame(null);
-    }
-  }, [screen, gameState]);
-
-  // Reset bot action counter whenever turn or player changes
-  useEffect(() => {
-    const key = `${gameState.turnNumber}-${gameState.currentPlayerIndex}`;
-    if (prevTurnKeyRef.current !== key) {
-      prevTurnKeyRef.current = key;
-      botActionsThisTurnRef.current = 0;
-      setHoveredVertexId(null);
-    }
-  }, [gameState.turnNumber, gameState.currentPlayerIndex]);
-
-  // Trigger educational Cloud Event every 3 full turns when enabled
-  useEffect(() => {
-    if (
-      screen !== 'playing' ||
-      !gameState.options.cloudEvents ||
-      gameState.phase !== 'roll' ||
-      gameState.currentPlayerIndex !== 0 ||
-      gameState.turnNumber <= 1 ||
-      gameState.turnNumber % 3 !== 0 ||
-      lastEventTurnRef.current === gameState.turnNumber ||
-      activeCloudEvent !== null
-    ) {
-      return;
-    }
-    lastEventTurnRef.current = gameState.turnNumber;
-    const ev = CLOUD_EVENTS[Math.floor(Math.random() * CLOUD_EVENTS.length)];
-    setActiveCloudEvent(ev);
-    setGameState((prev) => applyCloudEvent(prev, ev.id));
-  }, [
-    screen,
-    gameState.options.cloudEvents,
-    gameState.phase,
-    gameState.currentPlayerIndex,
-    gameState.turnNumber,
-    activeCloudEvent,
-  ]);
-
-  const showMicroTip = useCallback((conceptId: ConceptId) => {
-    const entry = CONCEPTS[conceptId];
-    if (!entry) return;
-    setMicroTip({ title: entry.title, text: entry.summary });
-    if (microTipTimerRef.current !== null) {
-      window.clearTimeout(microTipTimerRef.current);
-    }
-    microTipTimerRef.current = window.setTimeout(() => {
-      setMicroTip(null);
-    }, 5200);
-    setGameState((prev) => unlockConcept(prev, conceptId));
+  const show = useCallback((s: GameState) => {
+    gameRef.current = s;
+    setGame(s);
+    saveGame(s);
   }, []);
 
-  const triggerQuiz = useCallback(
-    (contextLabel: string) => {
-      if (!gameState.options.academyMode) return;
-      const q = QUIZ_QUESTIONS[quizCursorRef.current % QUIZ_QUESTIONS.length];
-      quizCursorRef.current += 1;
-      setActiveQuiz({ question: q, contextLabel });
+  const clearMarks = useCallback(() => {
+    setChosen(null);
+    setHint(null);
+    setLook(null);
+    setAdvice(null);
+  }, []);
+
+  /** Único punto por el que avanza la partida: guarda, suena y anota lo que se puede deshacer */
+  const act = useCallback(
+    (a: Action) => {
+      const prev = gameRef.current;
+      const next = prev && apply(prev, a);
+      if (!prev || !next) return;
+      const human = !prev.players[prev.current].cpu;
+      show(next);
+      playSound(next, a);
+      setHistory((h) => (UNDOABLE.includes(a.type) && human && next.current === prev.current && next.phase !== 'roll' ? [...h, prev] : []));
+      clearMarks();
+      // Comprar seguridad o firmar un contrato abre una pregunta sobre ese tema
+      const topic = a.type === 'measure' ? a.id : a.type === 'contract' ? CONTRACTS[a.id].needs : null;
+      const q = topic && human && next.quiz ? pickQuestion(next, topic) : null;
+      setModal((m) => (next.phase === 'over' ? { kind: 'end' } : q ? { kind: 'quiz', q } : m?.kind === 'trade' && next.phase === 'main' && next.current === prev.current ? m : null));
     },
-    [gameState.options.academyMode]
+    [show, clearMarks]
   );
 
-  const spawnFloatingGains = useCallback(
-    (
-      nextState: GameState,
-      gains: { hexId: number; playerId: number; resource: ResourceType; amount: number }[]
-    ) => {
-      if (gains.length === 0) return;
-      const newItems: FloatingGain[] = gains.map((g, idx) => {
-        const hex = nextState.board.hexes[g.hexId];
-        const jitterX = ((idx % 3) - 1) * 18;
-        const jitterY = -12 - Math.floor(idx / 3) * 16;
-        return {
-          id: gainIdRef.current++,
-          x: hex.x + jitterX,
-          y: hex.y + jitterY,
-          resource: g.resource,
-          amount: g.amount,
-          playerColor: nextState.players[g.playerId].color,
-        };
-      });
-      setFloatingGains((prev) => [...prev, ...newItems]);
-      window.setTimeout(() => {
-        const ids = new Set(newItems.map((i) => i.id));
-        setFloatingGains((prev) => prev.filter((item) => !ids.has(item.id)));
-      }, 1700);
-    },
-    []
-  );
+  const open = (s: GameState) => {
+    show(s);
+    setModal(null);
+    clearMarks();
+    setReply(null);
+    setPaused(false);
+    setHistory([]);
+    window.scrollTo(0, 0);
+  };
 
-  const handleStartNewGame = useCallback((config: GameConfig) => {
-    const fresh = createInitialGame(config);
-    setGameState(fresh);
-    setBuildMode('none');
-    setTradeOpen(false);
-    setGlossaryOpen(false);
-    setDevPicker(null);
-    setActiveQuiz(null);
-    setActiveCloudEvent(null);
-    setPendingBotOffer(null);
-    setHoveredVertexId(null);
-    setTutorialDismissed(false);
-    setMicroTip(null);
-    setFloatingGains([]);
-    setDdosBanner(false);
-    lastEventTurnRef.current = 0;
-    botOfferedTurnRef.current = -1;
-    setScreen('playing');
-    botActionsThisTurnRef.current = 0;
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-  }, []);
+  const goHome = () => {
+    setSaved(loadGame());
+    gameRef.current = null;
+    setGame(null);
+    setModal(null);
+    window.scrollTo(0, 0);
+  };
 
-  const handleContinueSaved = useCallback(() => {
-    if (!savedGame) return;
-    setGameState(savedGame);
-    setBuildMode('none');
-    setTradeOpen(false);
-    setGlossaryOpen(false);
-    setDevPicker(null);
-    setActiveQuiz(null);
-    setActiveCloudEvent(null);
-    setPendingBotOffer(null);
-    setScreen('playing');
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-  }, [savedGame]);
-
-  const handleToggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      soundEngine.setMuted(next);
-      saveMutePreference(next);
-      return next;
-    });
-  }, []);
-
-  const handleToggleColorblind = useCallback(() => {
-    setGameState((prev) => ({
-      ...prev,
-      options: {
-        ...prev.options,
-        colorblindMode: !prev.options.colorblindMode,
-      },
-    }));
-  }, []);
-
-  const handleReturnToSetup = useCallback(() => {
-    setScreen('title');
-    setBuildMode('none');
-    setTradeOpen(false);
-    setGlossaryOpen(false);
-    setDevPicker(null);
-    setActiveQuiz(null);
-    setActiveCloudEvent(null);
-    setPendingBotOffer(null);
-  }, []);
-
-  const triggerRollDice = useCallback(() => {
-    soundEngine.playDiceRoll();
-    setDiceAnimating(true);
-    window.setTimeout(() => setDiceAnimating(false), 440);
-
-    setGameState((prev) => {
-      const { state: next, gains } = rollDice(prev);
-      if (next.dice && next.dice[0] + next.dice[1] === 7) {
-        soundEngine.playDdosAlert();
-        setDdosBanner(true);
-        window.setTimeout(() => setDdosBanner(false), 2000);
-        showMicroTip('ddos');
-      } else if (gains.length > 0) {
-        soundEngine.playResourceCollect();
-        spawnFloatingGains(next, gains);
-      }
-      return next;
-    });
-  }, [spawnFloatingGains, showMicroTip]);
-
-  const activePlayer = gameState.players[gameState.currentPlayerIndex];
-  const isHumanTurn = screen === 'playing' && !activePlayer.isBot && gameState.phase !== 'gameover';
-  const anyModalOpen =
-    screen === 'title' ||
-    tradeOpen ||
-    glossaryOpen ||
-    devPicker !== null ||
-    activeQuiz !== null ||
-    activeCloudEvent !== null ||
-    pendingBotOffer !== null ||
-    gameState.phase === 'gameover';
-
-  // Discard player needing input (human or bot)
-  const pendingDiscardPlayerId = gameState.phase === 'discard' ? gameState.discardQueue[0] ?? null : null;
-  const pendingDiscardPlayer =
-    pendingDiscardPlayerId !== null ? gameState.players[pendingDiscardPlayerId] : null;
-  const showHumanDiscard =
-    screen === 'playing' && pendingDiscardPlayer !== null && !pendingDiscardPlayer.isBot;
-
-  const handleBuyDevCard = useCallback(() => {
-    if (
-      gameState.phase !== 'main' ||
-      gameState.devDeck.length === 0 ||
-      !canAfford(activePlayer.resources, BUILD_COSTS.dev)
-    ) {
-      return;
-    }
-    const nextCardType = gameState.devDeck[0];
-    soundEngine.playDevCard();
-    setBuildMode('none');
-    setGameState((prev) => {
-      const next = buyDevCard(prev);
-      if (next.phase === 'gameover') soundEngine.playVictory();
-      return next;
-    });
-    showMicroTip(nextCardType);
-    if (gameState.options.academyMode) {
-      triggerQuiz('Al comprar Carta de Desarrollo');
-    }
-  }, [gameState.phase, gameState.devDeck, gameState.options.academyMode, activePlayer.resources, showMicroTip, triggerQuiz]);
-
-  const handleEndTurn = useCallback(() => {
-    setBuildMode('none');
-    setTradeOpen(false);
-    setGameState((prev) => endTurn(prev));
-  }, []);
-
-  // Keyboard shortcuts (Enter/Space on title; D/E/N/C/K/T/G/M/Enter/Esc in play)
+  // La CPU espera mientras haya una ventana abierta
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const key = e.key.toLowerCase();
+    if (!game || modal || paused) return;
+    const a = cpuAction(game);
+    if (!a) return;
+    const id = window.setTimeout(() => act(a), CPU_DELAY_MS);
+    return () => window.clearTimeout(id);
+  }, [game, modal, paused, act]);
 
-      if (screen === 'title') {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          handleStartNewGame(DEFAULT_CONFIG);
-        }
-        return;
-      }
-
-      if (key === 'm') {
-        handleToggleMute();
-        return;
-      }
-      if (key === 'g') {
-        setGlossaryOpen((v) => !v);
-        return;
-      }
-      if (key === 'escape') {
-        if (glossaryOpen) setGlossaryOpen(false);
-        else if (tradeOpen) setTradeOpen(false);
-        else if (devPicker) setDevPicker(null);
-        else if (buildMode !== 'none') setBuildMode('none');
-        return;
-      }
-
-      if (!isHumanTurn || anyModalOpen || showHumanDiscard) return;
-
-      if (key === 'd' && gameState.phase === 'roll') {
-        triggerRollDice();
-      } else if (
-        key === 'e' &&
-        gameState.phase === 'main' &&
-        canAfford(activePlayer.resources, BUILD_COSTS.road) &&
-        getValidRoadEdges(gameState, activePlayer.id, null).length > 0
-      ) {
-        setBuildMode((m) => (m === 'road' ? 'none' : 'road'));
-      } else if (
-        key === 'n' &&
-        gameState.phase === 'main' &&
-        canAfford(activePlayer.resources, BUILD_COSTS.node) &&
-        getValidNodeVertices(gameState, activePlayer.id, false).length > 0
-      ) {
-        setBuildMode((m) => (m === 'node' ? 'none' : 'node'));
-      } else if (
-        key === 'c' &&
-        gameState.phase === 'main' &&
-        canAfford(activePlayer.resources, BUILD_COSTS.cluster) &&
-        getValidClusterVertices(gameState, activePlayer.id).length > 0
-      ) {
-        setBuildMode((m) => (m === 'cluster' ? 'none' : 'cluster'));
-      } else if (
-        key === 'k' &&
-        gameState.phase === 'main' &&
-        canAfford(activePlayer.resources, BUILD_COSTS.dev) &&
-        gameState.devDeck.length > 0
-      ) {
-        handleBuyDevCard();
-      } else if (key === 't' && gameState.phase === 'main') {
-        setBuildMode('none');
-        setTradeOpen(true);
-      } else if (e.key === 'Enter' && gameState.phase === 'main') {
-        handleEndTurn();
-      }
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      // La pregunta no se puede cerrar sin responder
+      if (modal && modal.kind !== 'quiz') setModal(null);
+      else if (!modal) clearMarks();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    screen,
-    handleStartNewGame,
-    handleToggleMute,
-    glossaryOpen,
-    tradeOpen,
-    devPicker,
-    buildMode,
-    isHumanTurn,
-    anyModalOpen,
-    showHumanDiscard,
-    gameState,
-    activePlayer,
-    triggerRollDice,
-    handleBuyDevCard,
-    handleEndTurn,
-  ]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [modal, clearMarks]);
 
-  // CPU Bot Sequencer (pauses while Cloud Event, Quiz, or Bot Trade Offer modal is open)
-  useEffect(() => {
-    if (
-      screen !== 'playing' ||
-      gameState.phase === 'gameover' ||
-      activeCloudEvent !== null ||
-      activeQuiz !== null ||
-      pendingBotOffer !== null ||
-      glossaryOpen
-    ) {
+  const me = game?.players[game.current];
+  const human = Boolean(game && me && !me.cpu && game.phase !== 'over');
+  const mode: Mode | null = !human ? null : game!.phase === 'node' ? 'site' : game!.phase === 'link' ? 'link' : game!.phase === 'main' ? chosen : null;
+  const spots = useMemo(() => {
+    if (!game || !mode) return [];
+    return { link: linkSpots, site: siteSpots, cpd: cpdSpots, repair: (s: GameState) => downSites(s, s.current) }[mode](game);
+  }, [game, mode]);
+
+  if (!game || !me) {
+    const { count, players, ...cfg } = setup;
+    return <TitleScreen setup={setup} saved={savedText(saved)} onChange={setSetup} onStart={() => open(createGame({ ...cfg, players: players.slice(0, count) }))} onContinue={() => saved && open(saved)} />;
+  }
+
+  const spot = (id: number) => act(mode === 'link' ? { type: 'link', e: id } : { type: mode!, v: id } as Action);
+
+  const askAdvice = () => {
+    const a = planTurn(game, Math.random, 'arquitecto');
+    setAdvice(adviceText(a));
+    if (a.type === 'link' || a.type === 'site' || a.type === 'cpd' || a.type === 'repair') {
+      setChosen(a.type);
+      setHint(a.type === 'link' ? a.e : a.v);
+    }
+  };
+
+  /** La CPU responde al momento; a una persona se le abre su propia ventana */
+  const offer: React.ComponentProps<typeof TradeDialog>['onOffer'] = (to, give, want) => {
+    act({ type: 'offer', to, give, want });
+    const s = gameRef.current!;
+    if (!s.offer) return;
+    if (!s.players[to].cpu) {
+      setModal(null);
       return;
     }
+    const ok = cpuAccepts(s);
+    act({ type: 'answer', ok });
+    setReply(ok ? `${s.players[to].name} acepta el trato.` : `${s.players[to].name} no lo acepta. Prueba a ofrecerle algo que le falte.`);
+  };
 
-    // Handle bot discards first (even during a human player's turn when 7 is rolled)
-    if (gameState.phase === 'discard') {
-      const firstId = gameState.discardQueue[0];
-      if (firstId !== undefined && gameState.players[firstId].isBot) {
-        const timer = window.setTimeout(() => {
-          setGameState((prev) => runBotDiscard(prev));
-        }, 420);
-        return () => window.clearTimeout(timer);
-      }
-      return;
-    }
+  const first = game.setup < game.players.length ? 'primer' : 'segundo';
+  const headline = {
+    over: 'Partida terminada',
+    node: `${me.name}: coloca tu ${first} nodo`,
+    link: `${me.name}: tiende un enlace desde ese nodo`,
+    roll: `Turno de ${me.name}: tira los dados`,
+    pick: `${me.name}: elige qué número se activa`,
+    main: mode ? { link: 'Elige por dónde va el enlace', site: 'Elige el cruce del nuevo nodo', cpd: 'Elige el nodo que quieres ampliar', repair: 'Elige el nodo que quieres reparar' }[mode] : `Turno de ${me.name}: construye, comercia o termina`,
+  }[game.phase];
+  const status = me.cpu && game.phase !== 'over' ? `Turno de ${me.name} (CPU)` : headline;
+  const detail = look !== null && mode === 'site' ? `${ZONES_AT[look].map((z) => `${RES[game.zones[z].res].name} ${game.zones[z].num}`).join(', ')}. En el ${Math.round(chanceAt(game, look) * 100)} % de las tiradas sale alguno de estos números.` : game.log[0]?.text;
 
-    if (!activePlayer.isBot) return;
-
-    const timer = window.setTimeout(() => {
-      if (gameState.phase === 'setup_node') {
-        soundEngine.playBuild('node');
-        setGameState((prev) => runBotSetupNode(prev));
-        return;
-      }
-      if (gameState.phase === 'setup_road') {
-        soundEngine.playBuild('road');
-        setGameState((prev) => runBotSetupRoad(prev));
-        return;
-      }
-      if (gameState.phase === 'roll') {
-        triggerRollDice();
-        return;
-      }
-      if (gameState.phase === 'move_robber') {
-        soundEngine.playDdosAlert();
-        setGameState((prev) => runBotMoveRobber(prev));
-        return;
-      }
-      if (gameState.phase === 'steal') {
-        setGameState((prev) => runBotSteal(prev));
-        return;
-      }
-      if (gameState.phase === 'road_building') {
-        soundEngine.playBuild('road');
-        setGameState((prev) => runBotRoadBuilding(prev));
-        return;
-      }
-      if (gameState.phase === 'main') {
-        // Occasionally let a bot propose a real fair trade offer to the human player
-        if (
-          botActionsThisTurnRef.current === 0 &&
-          gameState.turnNumber >= 2 &&
-          botOfferedTurnRef.current !== gameState.turnNumber
-        ) {
-          const offer = maybeGenerateBotTradeOffer(gameState, activePlayer.id);
-          if (offer) {
-            botOfferedTurnRef.current = gameState.turnNumber;
-            setPendingBotOffer(offer);
-            return;
-          }
-        }
-
-        if (botActionsThisTurnRef.current < 6) {
-          const { state: next, acted } = runSingleBotMainAction(gameState);
-          if (acted) {
-            botActionsThisTurnRef.current += 1;
-            if (next.phase === 'gameover') {
-              soundEngine.playVictory();
-            } else if (next.logs[0]?.kind === 'build') {
-              soundEngine.playBuild('node');
-            } else if (next.logs[0]?.kind === 'trade') {
-              soundEngine.playTrade();
-            } else if (next.logs[0]?.kind === 'dev') {
-              soundEngine.playDevCard();
-            }
-            setGameState(next);
-            return;
-          }
-        }
-        setGameState((prev) => endTurn(prev));
-      }
-    }, 520);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    screen,
-    gameState,
-    activePlayer.isBot,
-    activePlayer.id,
-    triggerRollDice,
-    activeCloudEvent,
-    activeQuiz,
-    pendingBotOffer,
-    glossaryOpen,
-  ]);
-
-  // Valid interactive targets for SVG board
-  const validNodeVertices = useMemo(() => {
-    if (!isHumanTurn) return new Set<number>();
-    if (gameState.phase === 'setup_node') {
-      return new Set(getValidNodeVertices(gameState, activePlayer.id, true));
-    }
-    if (gameState.phase === 'main' && buildMode === 'node') {
-      return new Set(getValidNodeVertices(gameState, activePlayer.id, false));
-    }
-    return new Set<number>();
-  }, [isHumanTurn, gameState, activePlayer.id, buildMode]);
-
-  const validClusterVertices = useMemo(() => {
-    if (!isHumanTurn || gameState.phase !== 'main' || buildMode !== 'cluster') {
-      return new Set<number>();
-    }
-    return new Set(getValidClusterVertices(gameState, activePlayer.id));
-  }, [isHumanTurn, gameState, activePlayer.id, buildMode]);
-
-  const validRoadEdges = useMemo(() => {
-    if (!isHumanTurn) return new Set<number>();
-    if (gameState.phase === 'setup_road') {
-      return new Set(getValidRoadEdges(gameState, activePlayer.id, gameState.lastSetupNodeId));
-    }
-    if (gameState.phase === 'road_building') {
-      return new Set(getValidRoadEdges(gameState, activePlayer.id, null));
-    }
-    if (gameState.phase === 'main' && buildMode === 'road') {
-      return new Set(getValidRoadEdges(gameState, activePlayer.id, null));
-    }
-    return new Set<number>();
-  }, [isHumanTurn, gameState, activePlayer.id, buildMode]);
-
-  const hoveredAnalysis = useMemo(() => {
-    if (hoveredVertexId === null || !validNodeVertices.has(hoveredVertexId)) return null;
-    return calculateVertexProbabilityAnalysis(gameState, activePlayer.id, hoveredVertexId);
-  }, [hoveredVertexId, validNodeVertices, gameState, activePlayer.id]);
-
-  const handleVertexClick = useCallback(
-    (vertexId: number) => {
-      if (!isHumanTurn) return;
-      setHoveredVertexId(null);
-      if (gameState.phase === 'setup_node') {
-        soundEngine.playBuild('node');
-        setGameState((prev) => placeSetupNode(prev, vertexId));
-        return;
-      }
-      if (gameState.phase === 'main' && buildMode === 'node') {
-        soundEngine.playBuild('node');
-        setGameState((prev) => {
-          const next = buildNode(prev, vertexId);
-          if (next.phase === 'gameover') soundEngine.playVictory();
-          return next;
-        });
-        setBuildMode('none');
-        return;
-      }
-      if (gameState.phase === 'main' && buildMode === 'cluster') {
-        soundEngine.playBuild('cluster');
-        setGameState((prev) => {
-          const next = buildCluster(prev, vertexId);
-          if (next.phase === 'gameover') soundEngine.playVictory();
-          return next;
-        });
-        showMicroTip('cluster');
-        setBuildMode('none');
-      }
-    },
-    [isHumanTurn, gameState.phase, buildMode, showMicroTip]
-  );
-
-  const handleEdgeClick = useCallback(
-    (edgeId: number) => {
-      if (!isHumanTurn) return;
-      if (gameState.phase === 'setup_road') {
-        soundEngine.playBuild('road');
-        setGameState((prev) => placeSetupRoad(prev, edgeId));
-        return;
-      }
-      if (gameState.phase === 'road_building') {
-        soundEngine.playBuild('road');
-        setGameState((prev) => buildRoad(prev, edgeId, true));
-        return;
-      }
-      if (gameState.phase === 'main' && buildMode === 'road') {
-        soundEngine.playBuild('road');
-        setGameState((prev) => {
-          const next = buildRoad(prev, edgeId, false);
-          if (next.phase === 'gameover') soundEngine.playVictory();
-          return next;
-        });
-        setBuildMode('none');
-      }
-    },
-    [isHumanTurn, gameState.phase, buildMode]
-  );
-
-  const handleHexClick = useCallback(
-    (hexId: number) => {
-      if (!isHumanTurn || gameState.phase !== 'move_robber') return;
-      soundEngine.playDdosAlert();
-      setGameState((prev) => moveRobber(prev, hexId));
-    },
-    [isHumanTurn, gameState.phase]
-  );
-
-  const handlePlayDevCard = useCallback(
-    (cardId: string) => {
-      const card = activePlayer.devCards.find((c) => c.id === cardId);
-      if (!card) return;
-      if (card.type === 'overclock' || card.type === 'monopolio') {
-        setDevPicker({ cardId, mode: card.type });
-        return;
-      }
-      soundEngine.playDevCard();
-      setBuildMode('none');
-      setGameState((prev) => {
-        const next = playDevCard(prev, cardId);
-        if (next.phase === 'gameover') soundEngine.playVictory();
-        return next;
-      });
-      showMicroTip(card.type);
-    },
-    [activePlayer.devCards, showMicroTip]
-  );
-
-  const handleConfirmDiscard = useCallback(
-    (toDiscard: ResourceHand) => {
-      if (pendingDiscardPlayerId === null) return;
-      soundEngine.playTrade();
-      setGameState((prev) => discardPlayerCards(prev, pendingDiscardPlayerId, toDiscard));
-    },
-    [pendingDiscardPlayerId]
-  );
-
-  const handleSelectStealTarget = useCallback((targetId: number) => {
-    soundEngine.playDdosAlert();
-    setGameState((prev) => executeSteal(prev, targetId));
-  }, []);
-
-  const handleBankTrade = useCallback(
-    (giveRes: ResourceType, receiveRes: ResourceType) => {
-      soundEngine.playTrade();
-      setGameState((prev) => tradeWithBank(prev, giveRes, receiveRes));
-    },
-    []
-  );
-
-  const handlePlayerTrade = useCallback((offer: TradeOffer, acceptorId: number) => {
-    soundEngine.playTrade();
-    setGameState((prev) => executePlayerTrade(prev, offer, acceptorId));
-  }, []);
-
-  const lastRolledNumber =
-    gameState.dice && gameState.phase !== 'setup_node' && gameState.phase !== 'setup_road'
-      ? gameState.dice[0] + gameState.dice[1]
-      : null;
-
-  // Guided 3-turn tutorial text
-  const showTutorial =
-    screen === 'playing' &&
-    gameState.options.tutorialMode &&
-    !tutorialDismissed &&
-    isHumanTurn &&
-    gameState.turnNumber <= 3;
-
-  const tutorialStepText = (() => {
-    if (gameState.phase === 'setup_node') {
-      return 'Guía (1/4): Coloca un Nodo en un vértice con números 6/8 o variedad de recursos. Pasa el ratón para ver la probabilidad exacta.';
-    }
-    if (gameState.phase === 'setup_road') {
-      return 'Guía (2/4): Tiende un Enlace de Fibra pegado al Nodo que acabas de colocar.';
-    }
-    if (gameState.phase === 'roll') {
-      return 'Guía (3/4): Pulsa "Tirar dados" [D] para recolectar recursos de todos los hexágonos con ese número.';
-    }
-    if (gameState.phase === 'main') {
-      return 'Guía (4/4): Comercia [T], construye Enlace [E]/Nodo [N]/Clúster [C] o termina tu turno [Enter].';
-    }
-    return null;
-  })();
-
-  const humanAcceptor = gameState.players.find((p) => !p.isBot);
+  const iconBtn = 'h-10 px-2.5 sm:px-3 inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-sm';
+  const anyHuman = game.players.some((p) => !p.cpu);
+  const notice = !modal && game.notice && anyHuman ? game.notice : null;
+  const asked = !modal && game.offer && !game.players[game.offer.to].cpu;
+  const last = game.phase !== 'over' && (lastRound(game) || game.round === MAX_ROUNDS);
 
   return (
-    <div className="min-h-screen lg:h-screen w-full lg:overflow-hidden bg-[#06101f] flex flex-col lg:flex-row">
-      {/* Main Hex Board Viewport */}
-      <main className="relative flex-1 h-[54vh] min-h-[340px] lg:h-full overflow-hidden">
-        <HexBoard
-          state={gameState}
-          buildMode={buildMode}
-          validNodeVertices={validNodeVertices}
-          validClusterVertices={validClusterVertices}
-          validRoadEdges={validRoadEdges}
-          floatingGains={floatingGains}
-          lastRolledNumber={lastRolledNumber}
-          colorblindMode={gameState.options.colorblindMode}
-          onVertexClick={handleVertexClick}
-          onVertexHover={setHoveredVertexId}
-          onEdgeClick={handleEdgeClick}
-          onHexClick={handleHexClick}
-          interactive={isHumanTurn}
-        />
-
-        {/* DDoS 7 Transient Alert Banner */}
-        {ddosBanner && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 animate-ddos-alert px-5 py-2 rounded-lg bg-rose-950/95 border border-rose-400 text-rose-100 font-display font-bold text-sm shadow-xl pointer-events-none">
-            ¡Ataque DDoS (7)! Reubica el Bot DDoS
+    <>
+      <div className="min-h-screen lg:h-screen flex flex-col" inert={modal !== null || notice !== null || Boolean(asked)}>
+        <header className="border-b border-slate-800 bg-[#0a1322] px-3 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+            <img src="./logo.png" alt="" className="w-8 h-8 sm:w-10 sm:h-10" />
+            <h1 className="font-display text-2xl font-bold hidden sm:block">GhostMalla</h1>
+            <span className="text-sm text-slate-300 whitespace-nowrap">
+              Ronda {game.round} · {last ? <strong className="text-amber-300">Última</strong> : `Meta ${game.target}`}
+            </span>
           </div>
-        )}
-
-        {/* Contextual Tutorial Strip (Turns 1-3) */}
-        {showTutorial && tutorialStepText && buildMode === 'none' && gameState.phase !== 'move_robber' && (
-          <div className="absolute top-3 left-3 right-3 sm:right-auto sm:max-w-sm z-20 flex items-start justify-between gap-2.5 px-3.5 py-2 rounded-lg bg-[#0b182c]/95 border border-cyan-500/50 text-xs text-slate-200 shadow-lg">
-            <span>{tutorialStepText}</span>
+          <div className="flex items-center gap-1.5">
+            <button type="button" className={iconBtn} aria-label="Ayuda" onClick={() => setModal({ kind: 'help' })}>
+              <BookOpen className="w-4 h-4" /> <span className="hidden md:inline">Ayuda</span>
+            </button>
             <button
               type="button"
-              onClick={() => setTutorialDismissed(true)}
-              className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-100 shrink-0"
+              className={iconBtn}
+              aria-label={muted ? 'Activar sonido' : 'Silenciar'}
+              onClick={() => {
+                soundEngine.setMuted(!muted);
+                saveMuted(!muted);
+                setMuted(!muted);
+              }}
             >
-              Ocultar
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+            <button type="button" className={iconBtn} aria-label="Inicio" title="La partida queda guardada" onClick={goHome}>
+              <House className="w-4 h-4" /> <span className="hidden md:inline">Inicio</span>
             </button>
           </div>
-        )}
+        </header>
 
-        {/* Build / Robber Active Prompt */}
-        {screen === 'playing' &&
-          isHumanTurn &&
-          (gameState.phase === 'move_robber' ||
-            gameState.phase === 'road_building' ||
-            buildMode !== 'none') && (
-            <div className="absolute top-3 left-3 z-20 flex items-center gap-3 px-3.5 py-2 rounded-lg bg-[#0b182c]/95 border border-cyan-500/70 text-xs font-medium text-cyan-100 shadow-lg">
-              <span>
-                {gameState.phase === 'move_robber'
-                  ? 'Haz clic en otro hexágono para mover el Bot DDoS'
-                  : gameState.phase === 'road_building'
-                  ? `Coloca ${gameState.roadBuildingRemaining} Enlace(s) de Fibra gratis`
-                  : buildMode === 'road'
-                  ? 'Elige una arista resaltada para tu Enlace de Fibra'
-                  : buildMode === 'node'
-                  ? 'Elige un vértice resaltado para tu Nodo'
-                  : 'Elige un Nodo propio para mejorar a Clúster'}
-              </span>
-              {buildMode !== 'none' && gameState.phase === 'main' && (
-                <button
-                  type="button"
-                  onClick={() => setBuildMode('none')}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold"
-                >
-                  Cancelar
-                </button>
-              )}
-            </div>
-          )}
-
-        {/* Live Vertex Probability Analysis Tooltip */}
-        {hoveredAnalysis && (
-          <div className="absolute bottom-3 left-3 z-20 max-w-xs px-3.5 py-2.5 rounded-lg bg-[#0b182c]/95 border border-cyan-500/60 text-xs shadow-xl pointer-events-none">
-            <div className="flex items-center justify-between gap-3 mb-1">
-              <span className="font-display font-bold text-white">Análisis de vértice</span>
-              <span className="font-mono-num font-bold text-cyan-300">
-                {hoveredAnalysis.chanceAnyPct}% / tirada
-              </span>
-            </div>
-            <div className="text-slate-300 font-mono-num mb-1">
-              {hoveredAnalysis.totalPips} pts prob · ~{hoveredAnalysis.expectedCardsPerTurn} cartas/turno
-            </div>
-            {hoveredAnalysis.resourcesCovered.length > 0 && (
-              <div className="text-emerald-300">
-                Cubre: {hoveredAnalysis.resourcesCovered.map((r) => RESOURCE_META[r].short).join(', ')}
+        <ul aria-label="Empresas" className={`border-b border-slate-800 bg-[#0a1322] p-2 grid gap-2 grid-cols-2 ${['', '', 'lg:grid-cols-2', 'lg:grid-cols-3', 'lg:grid-cols-4'][game.players.length]}`}>
+          {game.players.map((p, i) => (
+            <li key={i} data-testid="company" className={`rounded-lg border px-2.5 py-1.5 min-w-0 ${i === game.current ? 'border-white bg-slate-800' : 'border-slate-700'}`}>
+              <div className="flex items-center gap-2">
+                <TeamBadge p={i} size={18} />
+                <strong className="text-sm truncate flex-1">{p.name}</strong>
+                {p.congested && (
+                  <span className="text-xs text-rose-300" title="No cobrará en la próxima producción">
+                    DDoS
+                  </span>
+                )}
+                <strong data-testid="points" className="font-mono text-amber-300 whitespace-nowrap">
+                  {score(game, i).total} <span className="text-xs font-sans">pts</span>
+                </strong>
               </div>
-            )}
-            {hoveredAnalysis.missingResourcesForPlayer.length > 0 && (
-              <div className="text-amber-300">
-                Falta: {hoveredAnalysis.missingResourcesForPlayer.map((r) => RESOURCE_META[r].short).join(', ')}
+              <div className="flex flex-wrap gap-x-2.5 mt-1">
+                {RESOURCES.map((r) => (
+                  <span key={r} title={RES[r].name} className="inline-flex items-center gap-1 font-mono text-sm">
+                    <ResIcon res={r} size={14} />
+                    <span className="sr-only">{RES[r].name}</span>
+                    {p.hand[r]}
+                    {game.active !== null && game.gains[i][r] > 0 && <span className="text-xs text-emerald-300">+{game.gains[i][r]}</span>}
+                  </span>
+                ))}
               </div>
-            )}
-            {hoveredAnalysis.portLabel && (
-              <div className="text-sky-300 font-semibold mt-0.5">{hoveredAnalysis.portLabel}</div>
-            )}
-          </div>
-        )}
+            </li>
+          ))}
+        </ul>
 
-        {/* Micro Educational Tip Toast */}
-        {microTip && !hoveredAnalysis && (
-          <div className="absolute bottom-3 left-3 z-20 max-w-sm px-3.5 py-2.5 rounded-lg bg-[#0b182c]/95 border border-slate-700 text-xs shadow-xl">
-            <div className="flex items-center justify-between gap-3 mb-0.5">
-              <span className="font-bold text-cyan-300">{microTip.title}</span>
-              <button
-                type="button"
-                onClick={() => setMicroTip(null)}
-                className="text-slate-400 hover:text-white text-[11px]"
-              >
-                Cerrar
-              </button>
+        <main className="flex-1 lg:min-h-0 lg:grid lg:grid-cols-[minmax(0,1fr)_370px]">
+          <div className="lg:min-h-0 flex flex-col">
+            <div className="flex items-center justify-between gap-3 px-3 py-2 min-h-[60px] bg-[#0c1829]">
+              <div role="status" className="min-w-0 text-sm">
+                <p className="font-semibold">{status}</p>
+                <p className="text-slate-300">{detail}</p>
+              </div>
+              <div className="flex gap-2 shrink-0">
+                {chosen && (
+                  <button type="button" className={iconBtn} onClick={clearMarks}>
+                    Cancelar
+                  </button>
+                )}
+                {me.cpu && game.phase !== 'over' && (
+                  <button type="button" className={iconBtn} onClick={() => setPaused((v) => !v)}>
+                    {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />} {paused ? 'Seguir' : 'Pausar'}
+                  </button>
+                )}
+                {game.phase === 'over' && (
+                  <button type="button" className={btnPrimary} onClick={() => setModal({ kind: 'end' })}>
+                    Ver resultado
+                  </button>
+                )}
+              </div>
             </div>
-            <p className="text-slate-300 leading-snug">{microTip.text}</p>
+            <div className="lg:flex-1 lg:min-h-0 p-1">
+              <NetMap game={game} mode={mode} spots={spots} hint={hint} onSpot={spot} onLook={setLook} />
+            </div>
           </div>
-        )}
-      </main>
+          <SidePanel
+            game={game}
+            human={human}
+            mode={mode}
+            advice={advice}
+            canUndo={human && history.length > 0}
+            onMode={(m) => {
+              clearMarks();
+              setChosen(m);
+            }}
+            onAct={act}
+            onTrade={() => {
+              setReply(null);
+              setModal({ kind: 'trade' });
+            }}
+            onAdvice={askAdvice}
+            onUndo={() => {
+              show(history.at(-1)!);
+              setHistory((h) => h.slice(0, -1));
+              clearMarks();
+            }}
+          />
+        </main>
+      </div>
 
-      {/* Side HUD Panel */}
-      {screen === 'playing' && (
-        <HudPanel
-          state={gameState}
-          buildMode={buildMode}
-          muted={muted}
-          colorblindMode={gameState.options.colorblindMode}
-          diceAnimating={diceAnimating}
-          isHumanTurn={isHumanTurn}
-          onToggleMute={handleToggleMute}
-          onToggleColorblind={handleToggleColorblind}
-          onOpenGlossary={() => setGlossaryOpen(true)}
-          onResetGame={handleReturnToSetup}
-          onRollDice={triggerRollDice}
-          onSetBuildMode={setBuildMode}
-          onBuyDevCard={handleBuyDevCard}
-          onOpenTrade={() => {
-            setBuildMode('none');
-            setTradeOpen(true);
-          }}
-          onEndTurn={handleEndTurn}
-          onPlayDevCard={handlePlayDevCard}
-        />
-      )}
-
-      {/* Modals */}
-      {screen === 'title' && (
-        <SetupModal
-          hasSavedGame={savedGame !== null}
-          onStart={handleStartNewGame}
-          onContinue={handleContinueSaved}
-        />
-      )}
-
-      {glossaryOpen && (
-        <GlossaryModal
-          unlocked={gameState.unlockedConcepts}
-          onClose={() => setGlossaryOpen(false)}
-        />
-      )}
-
-      {activeQuiz && (
-        <QuizModal
-          question={activeQuiz.question}
-          contextLabel={activeQuiz.contextLabel}
-          onSkip={() => setActiveQuiz(null)}
-          onComplete={(correct, bonusResource) => {
-            setGameState((prev) =>
-              recordQuizResult(
-                prev,
-                prev.players.find((p) => !p.isBot)?.id ?? 0,
-                correct,
-                activeQuiz.question.conceptId,
-                bonusResource
-              )
-            );
-            setActiveQuiz(null);
-          }}
-        />
-      )}
-
-      {activeCloudEvent && (
-        <CloudEventModal
-          event={activeCloudEvent}
-          onContinue={() => setActiveCloudEvent(null)}
-        />
-      )}
-
-      {pendingBotOffer && humanAcceptor && (
-        <BotTradeOfferModal
-          state={gameState}
-          offer={pendingBotOffer}
-          onReject={() => setPendingBotOffer(null)}
-          onAccept={() => {
-            handlePlayerTrade(pendingBotOffer, humanAcceptor.id);
-            setPendingBotOffer(null);
-          }}
-        />
-      )}
-
-      {showHumanDiscard && pendingDiscardPlayerId !== null && (
-        <DiscardModal
-          state={gameState}
-          playerId={pendingDiscardPlayerId}
-          onConfirm={handleConfirmDiscard}
-        />
-      )}
-
-      {screen === 'playing' && isHumanTurn && gameState.phase === 'steal' && (
-        <StealModal state={gameState} onSelectTarget={handleSelectStealTarget} />
-      )}
-
-      {tradeOpen && isHumanTurn && gameState.phase === 'main' && (
-        <TradeModal
-          state={gameState}
-          onClose={() => setTradeOpen(false)}
-          onBankTrade={handleBankTrade}
-          onPlayerTrade={handlePlayerTrade}
-        />
-      )}
-
-      {devPicker && isHumanTurn && (
-        <DevPickerModal
-          mode={devPicker.mode}
-          onCancel={() => setDevPicker(null)}
-          onConfirmOverclock={(r1, r2) => {
-            soundEngine.playDevCard();
-            setGameState((prev) => playDevCard(prev, devPicker.cardId, { resources: [r1, r2] }));
-            showMicroTip('overclock');
-            setDevPicker(null);
-          }}
-          onConfirmMonopoly={(res) => {
-            soundEngine.playDevCard();
-            setGameState((prev) => playDevCard(prev, devPicker.cardId, { monopolyResource: res }));
-            showMicroTip('monopolio');
-            setDevPicker(null);
-          }}
-        />
-      )}
-
-      {screen === 'playing' && gameState.phase === 'gameover' && (
-        <VictoryModal state={gameState} onNewGame={handleReturnToSetup} />
-      )}
-    </div>
+      {modal?.kind === 'help' && <HelpDialog game={game} onClose={() => setModal(null)} />}
+      {modal?.kind === 'trade' && <TradeDialog game={game} reply={reply} onSwap={act} onOffer={offer} onClose={() => setModal(null)} />}
+      {modal?.kind === 'quiz' && <QuizDialog q={modal.q} name={me.name} onDone={act} />}
+      {modal?.kind === 'end' && <EndDialog game={game} onClose={() => setModal(null)} onNew={goHome} />}
+      {notice && <NoticeDialog notice={notice} dice={game.dice} onAck={() => act({ type: 'ack' })} />}
+      {asked && <OfferDialog game={game} onAnswer={(ok) => act({ type: 'answer', ok })} />}
+    </>
   );
 }
