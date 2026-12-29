@@ -6,10 +6,6 @@ class SoundEngine {
     this.muted = muted;
   }
 
-  isMuted(): boolean {
-    return this.muted;
-  }
-
   private ensureCtx(): AudioContext | null {
     if (this.muted || typeof window === 'undefined') return null;
     if (!this.ctx) {
@@ -64,11 +60,11 @@ class SoundEngine {
     this.tone(783.99, 0.18, 'triangle', 0.06, 0.13);
   }
 
-  playBuild(kind: 'road' | 'node' | 'cluster') {
-    if (kind === 'road') {
+  playBuild(kind: 'link' | 'site' | 'cpd') {
+    if (kind === 'link') {
       this.tone(240, 0.09, 'triangle', 0.09, 0, 320);
       this.tone(360, 0.12, 'triangle', 0.08, 0.06);
-    } else if (kind === 'node') {
+    } else if (kind === 'site') {
       this.tone(329.63, 0.1, 'triangle', 0.09, 0);
       this.tone(440, 0.12, 'triangle', 0.09, 0.06);
       this.tone(554.37, 0.18, 'sine', 0.08, 0.12);
@@ -80,7 +76,7 @@ class SoundEngine {
     }
   }
 
-  playDdosAlert() {
+  playIncident() {
     this.tone(420, 0.18, 'sawtooth', 0.07, 0, 220);
     this.tone(380, 0.18, 'sawtooth', 0.07, 0.2, 180);
     this.tone(180, 0.35, 'square', 0.06, 0.4, 95);
@@ -91,7 +87,7 @@ class SoundEngine {
     this.tone(659.25, 0.16, 'sine', 0.08, 0.07);
   }
 
-  playDevCard() {
+  playSecure() {
     this.tone(392, 0.12, 'triangle', 0.07, 0);
     this.tone(523.25, 0.14, 'triangle', 0.07, 0.06);
     this.tone(698.46, 0.22, 'sine', 0.08, 0.12);
@@ -104,10 +100,6 @@ class SoundEngine {
     });
     this.tone(523.25, 0.6, 'sine', 0.06, 0.33);
     this.tone(659.25, 0.6, 'sine', 0.06, 0.33);
-  }
-
-  playError() {
-    this.tone(160, 0.12, 'sawtooth', 0.05, 0, 120);
   }
 }
 
